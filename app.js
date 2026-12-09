@@ -17,16 +17,67 @@ const loadImage=src=>new Promise((ok,no)=>{let im=new Image();im.onload=()=>ok(i
 function orderQuad(points){let p=points.map(p=>({x:p.x,y:p.y}));let sum=p.map(q=>q.x+q.y),diff=p.map(q=>q.x-q.y);return [p[sum.indexOf(Math.min(...sum))],p[diff.indexOf(Math.max(...diff))],p[sum.indexOf(Math.max(...sum))],p[diff.indexOf(Math.min(...diff))]]}
 function overlap(a,b){let x1=Math.max(a.x,b.x),y1=Math.max(a.y,b.y),x2=Math.min(a.x+a.w,b.x+b.w),y2=Math.min(a.y+a.h,b.y+b.h),inter=Math.max(0,x2-x1)*Math.max(0,y2-y1);return inter/(a.w*a.h+b.w*b.h-inter||1)}
 async function detectAndCropCards(dataUrl){
- const cv=await waitForOpenCV(),img=await loadImage(dataUrl),maxSide=1800,scale=Math.min(1,maxSide/Math.max(img.naturalWidth,img.naturalHeight)),w=Math.round(img.naturalWidth*scale),h=Math.round(img.naturalHeight*scale);
- const canvas=document.createElement("canvas");canvas.width=w;canvas.height=h;const ctx=canvas.getContext("2d",{willReadFrequently:true});ctx.drawImage(img,0,0,w,h);
- let src=cv.imread(canvas),gray=new cv.Mat(),blur=new cv.Mat(),edges=new cv.Mat(),hier=new cv.Mat(),contours=new cv.MatVector(),kernel=cv.Mat.ones(3,3,cv.CV_8U);let found=[];
- try{cv.cvtColor(src,gray,cv.COLOR_RGBA2GRAY);cv.GaussianBlur(gray,blur,new cv.Size(5,5),0);cv.Canny(blur,edges,45,140);cv.dilate(edges,edges,kernel);cv.findContours(edges,contours,hier,cv.RETR_LIST,cv.CHAIN_APPROX_SIMPLE);
-  for(let i=0;i<contours.size();i++){let c=contours.get(i),peri=cv.arcLength(c,true),approx=new cv.Mat();cv.approxPolyDP(c,approx,.025*peri,true);if(approx.rows===4&&cv.isContourConvex(approx)){let area=Math.abs(cv.contourArea(approx)),pts=[];for(let j=0;j<4;j++)pts.push({x:approx.intPtr(j,0)[0],y:approx.intPtr(j,0)[1]});let xs=pts.map(p=>p.x),ys=pts.map(p=>p.y),bw=Math.max(...xs)-Math.min(...xs),bh=Math.max(...ys)-Math.min(...ys),ratio=Math.min(bw,bh)/Math.max(bw,bh);if(area>w*h*.018&&area<w*h*.82&&ratio>.56&&ratio<.84){let rect={x:Math.min(...xs),y:Math.min(...ys),w:bw,h:bh,area,pts:orderQuad(pts)};if(rect.w>55&&rect.h>70)found.push(rect)}}approx.delete();c.delete()}
- }finally{src.delete();gray.delete();blur.delete();edges.delete();hier.delete();contours.delete();kernel.delete()}
- found.sort((a,b)=>b.area-a.area);let selected=[];for(let r of found){if(selected.every(s=>overlap(r,s)<.48)){selected.push(r);if(selected.length===6)break}}
- if(!selected.length)throw Error("No clear card outlines detected. Place 2–6 cards fully in frame with small gaps, then retake the photo.");
- selected.sort((a,b)=>{let rowTol=Math.min(a.h,b.h)*.35;if(Math.abs(a.y-b.y)>rowTol)return a.y-b.y;return a.x-b.x});
- return selected.map((r,index)=>{let [tl,tr,br,bl]=r.pts.map(p=>({x:p.x*scale,y:p.y*scale}));let outW=630,outH=880,srcPts=cv.matFromArray(4,1,cv.CV_32FC2,[tl.x,tl.y,tr.x,tr.y,br.x,br.y,bl.x,bl.y]),dstPts=cv.matFromArray(4,1,cv.CV_32FC2,[0,0,outW-1,0,outW-1,outH-1,0,outH-1]),M=cv.getPerspectiveTransform(srcPts,dstPts),original=cv.imread(img),warped=new cv.Mat();cv.warpPerspective(original,warped,M,new cv.Size(outW,outH),cv.INTER_CUBIC,cv.BORDER_REPLICATE);let c=document.createElement("canvas");c.width=outW;c.height=outH;cv.imshow(c,warped);let result=c.toDataURL("image/jpeg",.9);srcPts.delete();dstPts.delete();M.delete();original.delete();warped.delete();return {image:result,fileName:`batch-card-${index+1}.jpg`,batchIndex:index+1}})
+ // Mobile-safe detector: analyze a small preview, inspect only outer contours,
+ // and reuse that same reduced image for perspective crops.
+ const cv=await waitForOpenCV();
+ const img=await loadImage(dataUrl);
+ const maxSide=900,scale=Math.min(1,maxSide/Math.max(img.naturalWidth,img.naturalHeight));
+ const w=Math.max(1,Math.round(img.naturalWidth*scale)),h=Math.max(1,Math.round(img.naturalHeight*scale));
+ const canvas=document.createElement("canvas");canvas.width=w;canvas.height=h;
+ const ctx=canvas.getContext("2d",{willReadFrequently:true});
+ if(!ctx)throw Error("This browser could not prepare the photo. Please try again.");
+ ctx.drawImage(img,0,0,w,h);
+ let src=null,gray=null,blur=null,edges=null,hier=null,contours=null,kernel=null;
+ const found=[];
+ try{
+  src=cv.imread(canvas);gray=new cv.Mat();blur=new cv.Mat();edges=new cv.Mat();hier=new cv.Mat();
+  contours=new cv.MatVector();kernel=cv.Mat.ones(3,3,cv.CV_8U);
+  cv.cvtColor(src,gray,cv.COLOR_RGBA2GRAY);
+  cv.GaussianBlur(gray,blur,new cv.Size(3,3),0);
+  cv.Canny(blur,edges,55,145);
+  cv.dilate(edges,edges,kernel);
+  cv.findContours(edges,contours,hier,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE);
+  const total=Math.min(contours.size(),100);
+  for(let i=0;i<total;i++){
+   let c=null,approx=null;
+   try{
+    c=contours.get(i);const peri=cv.arcLength(c,true);approx=new cv.Mat();
+    cv.approxPolyDP(c,approx,.025*peri,true);
+    if(approx.rows!==4||!cv.isContourConvex(approx))continue;
+    const area=Math.abs(cv.contourArea(approx)),pts=[];
+    for(let j=0;j<4;j++){const pt=approx.intPtr(j,0);pts.push({x:pt[0],y:pt[1]})}
+    const xs=pts.map(p=>p.x),ys=pts.map(p=>p.y),bw=Math.max(...xs)-Math.min(...xs),bh=Math.max(...ys)-Math.min(...ys);
+    const ratio=Math.min(bw,bh)/Math.max(bw,bh);
+    if(area>w*h*.012&&area<w*h*.88&&ratio>.52&&ratio<.86&&bw>35&&bh>45){
+     found.push({x:Math.min(...xs),y:Math.min(...ys),w:bw,h:bh,area,pts:orderQuad(pts)});
+    }
+   }finally{if(approx)approx.delete();if(c)c.delete()}
+  }
+  found.sort((a,b)=>b.area-a.area);
+  const selected=[];
+  for(const r of found){if(selected.every(x=>overlap(r,x)<.48)){selected.push(r);if(selected.length===6)break}}
+  if(!selected.length)throw Error("No clear card outlines detected. Place 2–6 cards fully in frame with small gaps, then retake the photo.");
+  selected.sort((a,b)=>{const tol=Math.min(a.h,b.h)*.35;if(Math.abs(a.y-b.y)>tol)return a.y-b.y;return a.x-b.x});
+  const results=[];
+  for(let i=0;i<selected.length;i++){
+   const r=selected[i],pts=r.pts,outW=315,outH=440;
+   let srcPts=null,dstPts=null,M=null,warped=null;
+   try{
+    srcPts=cv.matFromArray(4,1,cv.CV_32FC2,[pts[0].x,pts[0].y,pts[1].x,pts[1].y,pts[2].x,pts[2].y,pts[3].x,pts[3].y]);
+    dstPts=cv.matFromArray(4,1,cv.CV_32FC2,[0,0,outW-1,0,outW-1,outH-1,0,outH-1]);
+    M=cv.getPerspectiveTransform(srcPts,dstPts);warped=new cv.Mat();
+    cv.warpPerspective(src,warped,M,new cv.Size(outW,outH),cv.INTER_LINEAR,cv.BORDER_REPLICATE);
+    const out=document.createElement("canvas");out.width=outW;out.height=outH;cv.imshow(out,warped);
+    results.push({image:out.toDataURL("image/jpeg",.82),fileName:`batch-card-${i+1}.jpg`,batchIndex:i+1});
+   }finally{if(srcPts)srcPts.delete();if(dstPts)dstPts.delete();if(M)M.delete();if(warped)warped.delete()}
+  }
+  return results;
+ }catch(e){
+  if(e&&e.message)throw e;
+  throw Error("The phone could not process this photo. Try a smaller, brighter photo with fewer cards.");
+ }finally{
+  for(const m of [src,gray,blur,edges,hier,contours,kernel])if(m&&typeof m.delete==="function")m.delete();
+ }
 }
 function guess(t){let lines=t.split(/\n/).map(s=>s.trim()).filter(s=>s.length>2&&!/^(basic|stage|pokemon|trainer|supporter|item|energy|weakness|resistance|retreat|attack|damage|hp|©|[0-9/ -]+)$/i.test(s)&&s.length<38);return lines.sort((a,b)=>b.length-a.length)[0]||""}
 function getRawUsd(c){const p=c?.pricing?.tcgplayer||{};for(const key of ["normal","holofoil","reverse","reverse-holofoil","1st-edition","1st-edition-holofoil","unlimited","unlimited-holofoil"]){const v=p[key];if(v){const n=Number(v.marketPrice||v.midPrice||v.lowPrice||0);if(n>0)return n}}return 0}
@@ -41,7 +92,7 @@ function renderQueue(){ $("queue").innerHTML=queue.map((x,i)=>`<article class="s
 function matches(i){let x=queue[i],el=$("match-"+i);if(!el)return;el.innerHTML=x.matches.length?x.matches.map((m,j)=>`<button class="match" data-m="${i}:${j}"><b>${esc(m.name)}</b>${esc(m.set)} · #${esc(m.number)}${m.rarity?" · "+esc(m.rarity):""}<span>${m.price?cash(m.price)+" raw est.":"No USD raw quote"}</span>${m.confidence?`<small>Visual confidence ${Math.round(m.confidence*100)}%</small>`:""}</button>`).join(""):'<p>No database candidates. Check the name or retake a clearer photo.</p>';el.querySelectorAll("[data-m]").forEach(b=>b.onclick=()=>{let[a,j]=b.dataset.m.split(":").map(Number),z=queue[a];z.chosen=z.matches[j];z.name=z.chosen.name;z.price=z.chosen.price;z.set=z.chosen.set;z.number=z.chosen.number;z.manualConfirmed=false;renderQueue();matches(a)})}
 async function scan(){for(let i=0;i<queue.length;i++){let x=queue[i];if(x.done||x.busy)continue;x.busy=true;renderQueue();try{if(!window.Tesseract)throw Error("OCR library unavailable. Reload the page and try again.");status(`Reading card ${i+1} of ${queue.length}…`);const r=await Tesseract.recognize(x.image,"eng",{logger:m=>{if(m.status==="recognizing text")status(`Reading card ${i+1}: ${Math.round(m.progress*100)}%`)}});x.text=r.data.text||"";x.ocrName=guess(x.text);if(x.game==="pokemon"){x.statusText="OCR complete · searching free card catalog and comparing card images";renderQueue();x.matches=await findPokemonMatches(x.text,x.image);if(x.matches.length){const best=x.matches[0];x.statusText=(best.confidence||0)>.82?"Strong visual similarity + OCR catalog candidates · confirm exact printing":"Catalog candidates found · compare artwork, set and collector number"}else{x.statusText="No reliable catalog match · enter the card name to search manually"}}else if(x.ocrName){x.name=x.ocrName;x.matches=await lookup(x.game,x.ocrName,x.image);x.statusText=x.matches.length?"OCR name found · confirm catalog result":"No catalog match · confirm the name manually"}else{x.statusText="OCR did not find a clear card name · enter it manually"}x.done=true}catch(e){x.error=e.message;x.statusText=e.message;x.done=true}x.busy=false;renderQueue();matches(i)}status("Recognition finished. Verify every printing before saving.")}
 async function save(i){let x=queue[i];if(!x||(!x.chosen&&!x.manualConfirmed)){toast("Select a match or confirm a manual name first.");return}let condition=document.querySelector(`[data-cond="${i}"]`).value;await add({name:x.chosen?.name||x.name||"Unknown card",game:x.game,set:x.chosen?.set||x.set||"",number:x.chosen?.number||x.number||"",price:Number(x.chosen?.price??x.price)||0,condition,image:x.image,source:x.chosen?.source||"Manual / unverified",cardId:x.chosen?.id||"",rarity:x.chosen?.rarity||"",savedAt:new Date().toISOString(),ocr:x.text||"",recognitionDecision:x.decision||"manual"});queue.splice(i,1);renderQueue();await reload();status("Saved to your collection.");toast("Card saved")}
-async function files(fs,batch=false){let chosen=[...fs].filter(x=>x.type.startsWith("image/"));if(batch&&chosen.length){if(queue.length+6>24){toast("Finish or clear some queued cards before adding a batch.");return}status("Detecting up to six card outlines…");try{let photo=await toData(chosen[0]),cropped=await detectAndCropCards(photo);if(queue.length+cropped.length>24)throw Error("The scan queue can hold up to 24 cards. Save or remove cards first.");for(let x of cropped)queue.push({...x,game:$("game").value,matches:[],done:false,statusText:`Detected card ${x.batchIndex} of ${cropped.length} · waiting for recognition`});toast(`Detected ${cropped.length} card${cropped.length===1?"":"s"}. Starting recognition.`)}catch(err){status(err.message);toast("Multi-card detection needs a clearer photo.");$("multiInput").value="";return}}else{for(let f of chosen){if(queue.length>=24)break;queue.push({image:await toData(f),fileName:f.name,game:$("game").value,matches:[],done:false})}}renderQueue();$("cameraInput").value="";$("galleryInput").value="";$("multiInput").value="";scan()}
+async function files(fs,batch=false){let chosen=[...fs].filter(x=>x.type.startsWith("image/"));if(batch&&chosen.length){if(queue.length+6>24){toast("Finish or clear some queued cards before adding a batch.");return}status("Preparing a smaller photo for card detection…");try{let photo=await toData(chosen[0]);status("Detecting card outlines on a mobile-sized image…");let cropped=await detectAndCropCards(photo);if(queue.length+cropped.length>24)throw Error("The scan queue can hold up to 24 cards. Save or remove cards first.");for(let x of cropped)queue.push({...x,game:$("game").value,matches:[],done:false,statusText:`Detected card ${x.batchIndex} of ${cropped.length} · waiting for recognition`});toast(`Detected ${cropped.length} card${cropped.length===1?"":"s"}. Starting recognition.`)}catch(err){status(err.message||"Card detection stopped. Try a smaller photo.");toast("Card detection could not finish. Your collection is unchanged.");$("multiInput").value="";return}}else{for(let f of chosen){if(queue.length>=24)break;queue.push({image:await toData(f),fileName:f.name,game:$("game").value,matches:[],done:false})}}renderQueue();$("cameraInput").value="";$("galleryInput").value="";$("multiInput").value="";scan()}
 $("cameraInput").onchange=e=>files(e.target.files);$("galleryInput").onchange=e=>files(e.target.files);$("multiInput").onchange=e=>files(e.target.files,true);$("filter").oninput=render;
 $("exportBtn").onclick=()=>{let h=["Name","Game","Set","Number","Price USD","Condition","Source","Card ID","Saved"],rows=inventory.map(c=>[c.name,c.game,c.set,c.number,c.price,c.condition,c.source,c.cardId,c.savedAt]);let csv=[h,...rows].map(r=>r.map(v=>'"'+String(v??"").replace(/"/g,'""')+'"').join(",")).join("\n"),a=document.createElement("a");a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));a.download="tcg-vault-inventory.csv";a.click();URL.revokeObjectURL(a.href)};
 (async()=>{try{db=await openDB();await reload();try{await tcgFetch("/sets");$("connection").textContent="Free catalog connected · no API key"}catch{$("connection").textContent="Offline · local vault"}}catch(e){status("Local storage unavailable in this browser")}})();
