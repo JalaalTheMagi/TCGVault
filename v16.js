@@ -63,3 +63,4 @@
   window.findPokemonMatches=findV16;
   console.info("TCG Vault Pro v16 multi-region OCR/search patch loaded");
 })();
+<script src="v17.js?v=17.0"></script>
